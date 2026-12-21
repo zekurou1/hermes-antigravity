@@ -67,6 +67,26 @@ _OLD_TOOL_TRIM_TARGET_BYTES = 1_800
 _KEEP_RECENT_UNTRIMMED_MESSAGES = 4
 _SESSION_POOL_MAX_IDLE = 4
 _SESSION_POOL_IDLE_TTL_SECONDS = 300.0
+_DATA_IMAGE_URI_RE = re.compile(
+    r"^data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$"
+)
+_THOUGHT_LEVEL_MAP = {
+    "none": "low",
+    "minimal": "low",
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+    "ultra": "xhigh",
+}
+_AGY_ERROR_BANNER_RE = re.compile(
+    r"^(?:\u26a0\ufe0f?\s*)?"
+    r"(?:RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED)"
+    r"\s*\(code\s+\d{3}\)",
+    re.IGNORECASE,
+)
 
 ACP_SIGNIN_HINT = (
     "antigravity-acp has no Hermes-side sign-in: the official Antigravity CLI owns it. "
@@ -150,19 +170,58 @@ if ACPClient is not None:
         }
         return f"<tool_call>{json.dumps(payload, ensure_ascii=False)}</tool_call>"
 
-    def _render_transcript_message(message: dict[str, Any]) -> tuple[str, str]:
+    def _extract_image_blocks(content: Any) -> list[dict[str, str]]:
+        """Extract base64 image blocks from OpenAI/Anthropic multimodal message content."""
+        if not isinstance(content, list):
+            return []
+        images: list[dict[str, str]] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type") or "").strip().lower()
+            if kind == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else (img_obj if isinstance(img_obj, str) else "")
+                if isinstance(url, str):
+                    match = _DATA_IMAGE_URI_RE.match(url.strip())
+                    if match:
+                        mime = match.group(1).lower()
+                        b64 = re.sub(r"\s+", "", match.group(2))
+                        if b64:
+                            images.append({"type": "image", "data": b64, "mimeType": mime})
+            elif kind == "image":
+                src = item.get("source")
+                if isinstance(src, dict) and src.get("type") == "base64":
+                    mime = str(src.get("media_type") or "image/png").strip().lower()
+                    b64 = re.sub(r"\s+", "", str(src.get("data") or ""))
+                    if mime.startswith("image/") and b64:
+                        images.append({"type": "image", "data": b64, "mimeType": mime})
+                elif isinstance(item.get("data"), str) and isinstance(item.get("mimeType"), str):
+                    mime = item["mimeType"].strip().lower()
+                    b64 = re.sub(r"\s+", "", item["data"])
+                    if mime.startswith("image/") and b64:
+                        images.append({"type": "image", "data": b64, "mimeType": mime})
+        return images
+
+    def _render_transcript_message(message: dict[str, Any]) -> tuple[str, str, list[dict[str, str]]]:
         role = str(message.get("role") or "unknown").strip().lower()
         body_parts: list[str] = []
-        rendered_content = _render_message_content(message.get("content"))
+        content = message.get("content")
+        images = _extract_image_blocks(content)
+        rendered_content = _render_message_content(content)
         if rendered_content:
             body_parts.append(rendered_content)
+        if images:
+            body_parts.append(
+                " ".join(f"[Attached image: {img['mimeType']}]" for img in images)
+            )
         if role == "assistant":
             for tc in message.get("tool_calls") or ():
                 if rendered_tc := _serialize_tool_call(tc):
                     body_parts.append(rendered_tc)
         body = "\n".join(body_parts).strip()
         if not body:
-            return role, ""
+            return role, "", []
         if role == "tool":
             meta_bits: list[str] = []
             if tool_name := str(message.get("name") or "").strip():
@@ -170,31 +229,35 @@ if ACPClient is not None:
             if call_id := str(message.get("tool_call_id") or "").strip():
                 meta_bits.append(f"id={call_id}")
             header = f"Tool ({', '.join(meta_bits)})" if meta_bits else "Tool"
-            return role, f"{header}:\n{body}"
-        return role, f"{_ROLE_LABELS.get(role, 'Context')}:\n{body}"
+            return role, f"{header}:\n{body}", images
+        return role, f"{_ROLE_LABELS.get(role, 'Context')}:\n{body}", images
 
     def _split_system_and_conversation(
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
-    ) -> tuple[list[str], str, list[tuple[str, str, str]]]:
+    ) -> tuple[list[str], str, list[tuple[str, str, str, list[dict[str, str]]]]]:
         """Split prompt preamble/tools/system messages from the conversation transcript."""
         system_sections: list[str] = [
             *_PROMPT_PREAMBLE,
             *_render_tool_bridge_sections(tools, tool_choice),
         ]
-        conversation: list[tuple[str, str, str]] = []
+        conversation: list[tuple[str, str, str, list[dict[str, str]]]] = []
         for message in (m for m in messages if isinstance(m, dict)):
-            role, rendered = _render_transcript_message(message)
+            role, rendered, images = _render_transcript_message(message)
             if not rendered:
                 continue
             if role in ("system", "developer"):
                 system_sections.append(rendered)
             else:
-                digest = hashlib.sha256(
-                    f"{role}\0{rendered}".encode("utf-8", errors="replace")
-                ).hexdigest()
-                conversation.append((role, rendered, digest))
+                hasher = hashlib.sha256()
+                hasher.update(f"{role}\0{rendered}".encode("utf-8", errors="replace"))
+                for img in images:
+                    hasher.update(b"\0img:")
+                    hasher.update(img["mimeType"].encode("utf-8", errors="replace"))
+                    hasher.update(b":")
+                    hasher.update(img["data"].encode("ascii", errors="ignore"))
+                conversation.append((role, rendered, hasher.hexdigest(), images))
         cleaned_system = [s.strip() for s in system_sections if s and s.strip()]
         return cleaned_system, "\n\n".join(cleaned_system), conversation
 
@@ -220,7 +283,7 @@ if ACPClient is not None:
         return f"{header}\n{_slice_middle_bytes(body, body_budget, 'earlier tool output')}"
 
     def _fit_prompt_to_budget(
-        entries: list[tuple[str, str, str]],
+        entries: list[tuple[Any, ...]],
         *,
         prefix_sections: list[str],
         suffix: str,
@@ -228,7 +291,7 @@ if ACPClient is not None:
         transcript_header: str = "Conversation transcript:\n\n",
     ) -> str:
         """Keep the prompt under ``max_bytes`` UTF-8 bytes without losing the newest turn."""
-        blocks = [text for _, text, _ in entries]
+        blocks = [entry[1] for entry in entries]
         full = _assemble_prompt(prefix_sections, blocks, suffix, transcript_header=transcript_header)
         if _utf8_len(full) <= max_bytes:
             return full
@@ -236,7 +299,8 @@ if ACPClient is not None:
         # Pass 1a: shrink bulky older tool outputs while leaving recent turns intact.
         protected_start = max(0, len(entries) - _KEEP_RECENT_UNTRIMMED_MESSAGES)
         trimmed_blocks: list[str] = []
-        for idx, (role, text, _) in enumerate(entries):
+        for idx, entry in enumerate(entries):
+            role, text = entry[0], entry[1]
             if idx < protected_start and role == "tool" and _utf8_len(text) > _OLD_TOOL_TRIM_THRESHOLD_BYTES:
                 trimmed_blocks.append(_trim_tool_block(text, _OLD_TOOL_TRIM_TARGET_BYTES))
             else:
@@ -250,7 +314,7 @@ if ACPClient is not None:
         # Pass 1b: if still over budget, trim oversized recent tool outputs (keeping head + tail)
         # rather than letting a single massive tool dump evict surrounding turns in Pass 2.
         for idx in range(protected_start, len(entries)):
-            role, _, _ = entries[idx]
+            role = entries[idx][0]
             if role == "tool" and _utf8_len(trimmed_blocks[idx]) > 16_000:
                 trimmed_blocks[idx] = _trim_tool_block(trimmed_blocks[idx], 16_000)
         pass1b = _assemble_prompt(
@@ -317,6 +381,61 @@ if ACPClient is not None:
             result = _slice_middle_bytes(result, max_bytes, "prompt")
         return result
 
+    def _resolve_thought_level(
+        reasoning_effort: Any = None, extra_body: Any = None
+    ) -> str | None:
+        raw: Any = reasoning_effort
+        if not raw and isinstance(extra_body, dict):
+            reasoning = extra_body.get("reasoning")
+            if isinstance(reasoning, dict):
+                if reasoning.get("enabled") is False:
+                    return "low"
+                raw = reasoning.get("effort")
+            elif isinstance(extra_body.get("reasoning_effort"), str):
+                raw = extra_body.get("reasoning_effort")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        return _THOUGHT_LEVEL_MAP.get(raw.strip().lower())
+
+    def _thought_level_selection_request(
+        session: dict[str, Any], desired_level: str | None
+    ) -> tuple[str, dict[str, str]] | None:
+        session_id = str(session.get("sessionId") or "").strip()
+        if not session_id or not desired_level:
+            return None
+        option = next(
+            (
+                opt for opt in (session.get("configOptions") or [])
+                if isinstance(opt, dict) and "thought_level" in (opt.get("category"), opt.get("id"))
+            ),
+            None,
+        )
+        if not option:
+            return None
+        offered = [
+            str(entry.get("value") or "").strip()
+            for entry in (option.get("options") or [])
+            if isinstance(entry, dict) and str(entry.get("value") or "").strip()
+        ]
+        if offered and desired_level not in offered:
+            return None
+        if str(option.get("currentValue") or "").strip() == desired_level:
+            return None
+        return (
+            "session/set_config_option",
+            {
+                "sessionId": session_id,
+                "configId": str(option.get("id") or "thought_level"),
+                "value": desired_level,
+            },
+        )
+
+    def _is_agy_error_banner(reply_text: str, usage: SimpleNamespace) -> bool:
+        if getattr(usage, "total_tokens", 0) > 0:
+            return False
+        stripped = (reply_text or "").strip()
+        return bool(stripped and _AGY_ERROR_BANNER_RE.match(stripped))
+
     def _extract_usage(
         prompt_result: Any, usage_updates: list[dict[str, Any]]
     ) -> SimpleNamespace:
@@ -353,6 +472,7 @@ if ACPClient is not None:
             self.stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
             self.request_ids = iter(range(1, 1 << 62))
             self.session_id = ""
+            self.supports_images = False
             self.supports_session_reuse = False
             self.committed_hashes: list[str] = []
             self.last_used = time.monotonic()
@@ -460,7 +580,7 @@ if ACPClient is not None:
             return dead
 
         def checkout(
-            self, key: tuple[Any, ...], conversation: list[tuple[str, str, str]]
+            self, key: tuple[Any, ...], conversation: list[tuple[Any, ...]]
         ) -> tuple[_LiveACPSession | None, int]:
             now = time.monotonic()
             picked: _LiveACPSession | None = None
@@ -544,6 +664,10 @@ if ACPClient is not None:
                 return f"{self.label}: {self.auth_required_hint}"
             return None
 
+        def cancel(self) -> None:
+            """Cross-thread abort hook called by Hermes on Stop/interrupt."""
+            self.close()
+
         def _detach_process(self, proc: subprocess.Popen[str]) -> None:
             with self._active_process_lock:
                 self._active_processes.discard(proc)
@@ -555,6 +679,7 @@ if ACPClient is not None:
             *,
             deadline: float,
             requested_model: str,
+            thought_level: str | None = None,
             allow_file_requests: bool = True,
         ) -> _LiveACPSession:
             proc = self._spawn()
@@ -567,6 +692,8 @@ if ACPClient is not None:
                 caps = init_result.get("agentCapabilities") if isinstance(init_result, dict) else None
                 meta = caps.get("_meta") if isinstance(caps, dict) else None
                 ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
+                prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else None
+                sess.supports_images = bool(isinstance(prompt_caps, dict) and prompt_caps.get("image"))
                 # Deliberately do NOT send ``_meta.antigravity.systemPrompt.append`` on
                 # ``session/new``: in agy 1.6.1 it flips ``agentScript=true`` and causes
                 # Google's backend to reject real Hermes prompts on Gemini Neon with HTTP 429
@@ -589,10 +716,12 @@ if ACPClient is not None:
                             disabled=self.model_entry_disabled,
                         )
                         if selection is not None:
-                            sess.request(
+                            updated = sess.request(
                                 self, selection[0], selection[1],
                                 deadline=deadline, allow_file_requests=allow_file_requests,
                             )
+                            if isinstance(updated, dict) and isinstance(updated.get("configOptions"), list):
+                                session = {**session, "configOptions": updated["configOptions"]}
                         else:
                             logger.warning(
                                 "%s does not offer model %r; using the session default.",
@@ -603,6 +732,19 @@ if ACPClient is not None:
                             "%s model selection for %r failed; continuing with the session default: %s",
                             self.label, requested_model, exc,
                         )
+                if thought_level:
+                    try:
+                        tl_req = _thought_level_selection_request(session, thought_level)
+                        if tl_req is not None:
+                            sess.request(
+                                self, tl_req[0], tl_req[1],
+                                deadline=deadline, allow_file_requests=allow_file_requests,
+                            )
+                    except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
+                        logger.warning(
+                            "%s thought_level %r failed; continuing with session default: %s",
+                            self.label, thought_level, exc,
+                        )
                 return sess
             except BaseException:
                 self._release_process(proc)
@@ -611,20 +753,24 @@ if ACPClient is not None:
         def _create_chat_completion(
             self, *, model: str | None = None, messages: list[dict[str, Any]] | None = None,
             timeout: float | None = None, tools: list[dict[str, Any]] | None = None,
-            tool_choice: Any = None, stream: bool = False, **_: Any,
+            tool_choice: Any = None, stream: bool = False, reasoning_effort: Any = None,
+            extra_body: Any = None, **_: Any,
         ) -> Any:
             timeout_seconds = _effective_timeout(timeout)
             requested_model = str(model or "").strip()
+            thought_level = _resolve_thought_level(reasoning_effort, extra_body)
             system_sections, system_text, conversation = _split_system_and_conversation(
                 messages or [], tools=tools, tool_choice=tool_choice,
             )
             system_hash = hashlib.sha256(system_text.encode("utf-8", errors="replace")).hexdigest()
             pool_key = (
-                self._acp_command, tuple(self._acp_args), self._acp_cwd, requested_model, system_hash,
+                self._acp_command, tuple(self._acp_args), self._acp_cwd,
+                requested_model, thought_level or "", system_hash,
             )
             response_text, reasoning, usage = self._run_antigravity_turn(
                 pool_key=pool_key,
                 requested_model=requested_model,
+                thought_level=thought_level,
                 system_sections=system_sections,
                 conversation=conversation,
                 timeout_seconds=timeout_seconds,
@@ -649,8 +795,9 @@ if ACPClient is not None:
             *,
             pool_key: tuple[Any, ...],
             requested_model: str,
+            thought_level: str | None,
             system_sections: list[str],
-            conversation: list[tuple[str, str, str]],
+            conversation: list[tuple[str, str, str, list[dict[str, str]]]],
             timeout_seconds: float,
         ) -> tuple[str, str, SimpleNamespace]:
             deadline = time.monotonic() + timeout_seconds
@@ -680,16 +827,23 @@ if ACPClient is not None:
                         sess = self._open_live_session(
                             deadline=deadline,
                             requested_model=requested_model,
+                            thought_level=thought_level,
                         )
+                        entries_to_send = conversation
                         prompt_text = _fit_prompt_to_budget(
                             conversation,
                             prefix_sections=system_sections,
                             suffix="Continue the conversation from the latest user request.",
                         )
+                    prompt_blocks: list[dict[str, Any]] = []
+                    if getattr(sess, "supports_images", False):
+                        for entry in entries_to_send:
+                            prompt_blocks.extend(entry[3])
+                    prompt_blocks.append({"type": "text", "text": prompt_text})
                     prompt_result = sess.request(
                         self,
                         "session/prompt",
-                        {"sessionId": sess.session_id, "prompt": [{"type": "text", "text": prompt_text}]},
+                        {"sessionId": sess.session_id, "prompt": prompt_blocks},
                         deadline=deadline,
                         text_parts=text_parts,
                         reasoning_parts=reasoning_parts,
@@ -697,8 +851,9 @@ if ACPClient is not None:
                     )
                     usage = _extract_usage(prompt_result, usage_updates)
                     reply_text = "".join(text_parts)
-                    # Do not pool a session whose turn ended with zero usage (e.g. agy acp
-                    # emitting an internal 429/error banner as text with stopReason=end_turn).
+                    if _is_agy_error_banner(reply_text, usage):
+                        raise RuntimeError(f"{self.label}: {reply_text.strip()}")
+                    # Do not pool a session whose turn ended with zero usage.
                     healthy_turn = usage.total_tokens > 0
                     if sess.supports_session_reuse and healthy_turn and sess.is_alive() and not self.is_closed:
                         sess.committed_hashes = [c[2] for c in conversation]
@@ -743,12 +898,20 @@ if ACPClient is not None:
                 env.pop(key, None)
             env.update(GEMINI_HOME=self._acp_args[2], AGY_CLI_FORCE_FILE_TOKEN_STORAGE="1",
                        AGY_ACP_FORCE_FILE_STORAGE="1", AGY_CLI_DISABLE_AUTO_UPDATE="true")
-            proc = subprocess.Popen(
-                [self._acp_command, *self._acp_args], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                errors="replace", bufsize=1, cwd=self._acp_cwd, env=env,
-                creationflags=windows_hide_flags(),
-            )
+            try:
+                proc = subprocess.Popen(
+                    [self._acp_command, *self._acp_args], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                    errors="replace", bufsize=1, cwd=self._acp_cwd, env=env,
+                    creationflags=windows_hide_flags(),
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    f"Could not start {self.label} command '{self._acp_command}'. {self._missing_command_hint()}"
+                ) from exc
+            if proc.stdin is None or proc.stdout is None:
+                proc.kill()
+                raise RuntimeError(f"{self.label} process did not expose stdin/stdout pipes.")
             with self._active_process_lock:
                 self._active_processes.add(proc)
                 self.is_closed = False
@@ -756,6 +919,21 @@ if ACPClient is not None:
 
     class AntigravityACPProfile(ProviderProfile):
         """Primary profile: the official Antigravity CLI over ACP (``agy acp``)."""
+
+        def build_api_kwargs_extras(
+            self,
+            *,
+            reasoning_config: dict | None = None,
+            **_: Any,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            """Forward Hermes's reasoning effort picker to ``AntigravityACPClient``."""
+            if isinstance(reasoning_config, dict):
+                if reasoning_config.get("enabled") is False:
+                    return {}, {"reasoning_effort": "low"}
+                effort = str(reasoning_config.get("effort") or "").strip().lower()
+                if effort:
+                    return {}, {"reasoning_effort": effort}
+            return {}, {}
 
         def create_client(self, **client_kwargs: Any) -> Any:
             """Return the ACP client. The core passes the resolved command/args in kwargs."""
@@ -834,6 +1012,7 @@ if ACPClient is not None:
             env_vars=("ANTIGRAVITY_ACP_COMMAND", "ANTIGRAVITY_ACP_ARGS"),
             supports_health_check=False,
             supports_model_listing=False,
+            supports_vision=True,
             static_models=(),
             fallback_models=(),
             # Legacy direct-OAuth variables, never read here; scrubbed from the ACP

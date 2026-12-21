@@ -262,6 +262,19 @@ def main() -> int:
                     "result": {
                         "sessionId": "fake-session-1",
                         "models": {"currentModelId": current, "availableModels": entries},
+                        "configOptions": [
+                            {
+                                "id": "thought_level",
+                                "category": "thought_level",
+                                "currentValue": "high",
+                                "options": [
+                                    {"value": "low"},
+                                    {"value": "medium"},
+                                    {"value": "high"},
+                                    {"value": "xhigh"},
+                                ],
+                            }
+                        ],
                     },
                 })
         elif method in ("session/set_model", "session/set_config_option"):

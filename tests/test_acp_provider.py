@@ -504,8 +504,8 @@ def test_prompt_budget_preserves_latest_user_turn_and_tool_metadata():
     ]
     system_sections, system_text, conversation = _acp._split_system_and_conversation(messages)
     assert "SYS_PROMPT_MARKER" in system_text
-    assert any("call_old_1" in text and "execute_code" in text for _, text, _ in conversation)
-    assert any("Tool (execute_code, id=call_old_1):" in text for _, text, _ in conversation)
+    assert any("call_old_1" in text and "execute_code" in text for _, text, _, _ in conversation)
+    assert any("Tool (execute_code, id=call_old_1):" in text for _, text, _, _ in conversation)
 
     prompt = _acp._fit_prompt_to_budget(
         conversation,
@@ -625,27 +625,134 @@ def test_antigravity_capabilities_reuse_session_report_usage_and_avoid_agent_scr
         fake.stop()
 
 
-def test_zero_usage_error_turn_is_not_pooled():
-    """An agy acp turn returning an error banner with zero usage must reap the child instead of pooling it."""
+def test_zero_usage_error_turn_raises_and_is_not_pooled():
+    """An agy acp 429/error banner with zero usage must raise RuntimeError and reap the child."""
     if not _ACP_AVAILABLE:
         return
     fake = _FakeAgy(
         caps={"_meta": {"antigravity": {"turnUsage": True}}},
         script=[
-            {"op": "chunk", "text": "RESOURCE_EXHAUSTED (code 429)"},
+            {"op": "chunk", "text": "\u26a0\ufe0f RESOURCE_EXHAUSTED (code 429): Resource has been exhausted."},
             {"op": "result", "stopReason": "end_turn"},
         ],
     )
     try:
         c = fake.client()
-        r = c.chat.completions.create(
-            model="fake-model-a",
-            messages=[{"role": "user", "content": "hi"}],
-            timeout=15,
-        )
+        try:
+            c.chat.completions.create(
+                model="fake-model-a",
+                messages=[{"role": "user", "content": "hi"}],
+                timeout=15,
+            )
+        except RuntimeError as exc:
+            assert "RESOURCE_EXHAUSTED" in str(exc) and "429" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError for zero-usage 429 banner")
         c.close()
-        assert "429" in r.choices[0].message.content
         assert fake.live_children() == []
     finally:
         _acp._SESSION_POOL.close_all()
         fake.stop()
+
+
+def test_cancel_interrupts_live_session():
+    """Hermes cross-thread abort calls client.cancel() to stop non-HTTP providers."""
+    if not _ACP_AVAILABLE:
+        return
+    fake = _FakeAgy(script=[{"op": "hang"}])
+    client = fake.client()
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            client.chat.completions.create(
+                model="fake-model-a",
+                messages=[{"role": "user", "content": "hi"}],
+                timeout=30,
+            )
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not fake.live_children():
+            time.sleep(0.02)
+        assert fake.live_children(), "fake child never started"
+        client.cancel()
+        thread.join(timeout=20)
+        assert not thread.is_alive(), "cancel() did not unblock the live session"
+        assert fake.live_children() == [], "child survived cancel()"
+        assert "error" in outcome
+    finally:
+        _acp._SESSION_POOL.close_all()
+        fake.stop()
+
+
+def test_reasoning_effort_and_images_forwarded_over_acp():
+    """reasoning_effort maps to ACP thought_level and data-URI images forward as ACP image blocks."""
+    if not _ACP_AVAILABLE:
+        return
+    profile = antigravity_acp_profile()
+    assert profile.supports_vision is True
+    assert profile.build_api_kwargs_extras(reasoning_config={"effort": "medium"}) == (
+        {}, {"reasoning_effort": "medium"}
+    )
+    assert profile.build_api_kwargs_extras(reasoning_config={"enabled": False}) == (
+        {}, {"reasoning_effort": "low"}
+    )
+
+    sample_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    fake = _FakeAgy(
+        caps={"promptCapabilities": {"image": True}},
+        script=[{"op": "chunk", "text": "red"}, {"op": "result", "stopReason": "end_turn"}],
+    )
+    try:
+        c = fake.client()
+        r = c.chat.completions.create(
+            model="fake-model-a",
+            reasoning_effort="med",
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What color?"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{sample_b64}"}},
+                ],
+            }],
+            timeout=15,
+        )
+        c.close()
+        assert r.choices[0].message.content == "red"
+        frames = fake.received_frames()
+        cfg_sets = [f for f in frames if f.get("method") == "session/set_config_option"]
+        assert any(
+            f["params"].get("configId") == "thought_level" and f["params"].get("value") == "medium"
+            for f in cfg_sets
+        ), f"thought_level not set: {cfg_sets}"
+        prompts = [f for f in frames if f.get("method") == "session/prompt"]
+        blocks = prompts[-1]["params"]["prompt"]
+        img_blocks = [b for b in blocks if b.get("type") == "image"]
+        assert len(img_blocks) == 1
+        assert img_blocks[0]["mimeType"] == "image/png"
+        assert img_blocks[0]["data"] == sample_b64
+    finally:
+        _acp._SESSION_POOL.close_all()
+        fake.stop()
+
+
+def test_named_client_spawn_maps_missing_binary():
+    if not _ACP_AVAILABLE:
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "work"
+        folder.mkdir()
+        profile, = _acp.named_profiles(Path(tmp))
+        client = profile.create_client(acp_command="/nonexistent/agy-missing-xyz")
+        try:
+            client._spawn()
+        except RuntimeError as exc:
+            assert "Could not start" in str(exc)
+            assert "ANTIGRAVITY_ACP_COMMAND" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError for missing binary")
