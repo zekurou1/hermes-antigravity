@@ -17,7 +17,7 @@ foreach ($name in "personal", "work") {
 
 Restart Hermes and select `antigravity-personal` or `antigravity-work` in `/model`, or set `model.provider` directly. Each folder registers a provider even before login. Start names with a lowercase ASCII letter, followed by up to 47 lowercase letters, digits, underscores or hyphens. The name `acp` is reserved. Use only trusted local directories. Keep these folders private and outside source control.
 
-The original `antigravity-acp` provider still uses the default CLI profile and accepts `ANTIGRAVITY_ACP_ARGS`. Named providers pin their own arguments and share the CLI executable override. Switching is manual. Hermes memory and history stay shared within one Hermes profile. To hide a provider, move its folder outside the accounts directory and restart. This preserves the login.
+Only when no named accounts exist, `antigravity-acp` (alias `agy-acp`) uses the default CLI profile and accepts `ANTIGRAVITY_ACP_ARGS`. Named providers pin their own arguments and share the CLI executable override. Switching is manual. Hermes memory and history stay shared within one Hermes profile. To hide a provider, move its folder outside the accounts directory and restart. This preserves the login.
 
 ---
 

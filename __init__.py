@@ -28,14 +28,16 @@ if _ACPClientBase is None:
         MIN_CORE_VERSION,
     )
 else:
-    antigravity_acp = antigravity_acp_profile()
-    register_provider(antigravity_acp)
-    logger.debug("Antigravity ACP provider registered")
-
     from hermes_constants import get_hermes_home
 
     try:
-        for account in named_profiles(get_hermes_home() / "antigravity-accounts"):
-            register_provider(account)
+        accounts = list(named_profiles(get_hermes_home() / "antigravity-accounts"))
     except OSError as exc:
         logger.warning("Could not scan Antigravity account directories: %s", exc)
+    else:
+        if accounts:
+            for account in accounts:
+                register_provider(account)
+        else:
+            antigravity_acp = antigravity_acp_profile()
+            register_provider(antigravity_acp)

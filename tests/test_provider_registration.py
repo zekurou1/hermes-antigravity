@@ -83,7 +83,7 @@ def test_named_accounts_are_isolated_across_all_client_paths():
              patch("providers.register_provider") as register:
             _load_repo_package("two_accounts")
             assert [call.args[0].name for call in register.call_args_list] == [
-                "antigravity-acp", "antigravity-personal", "antigravity-work",
+                "antigravity-personal", "antigravity-work",
             ]
         personal, work = acp.named_profiles(root)
         assert [personal.name, work.name] == ["antigravity-personal", "antigravity-work"]

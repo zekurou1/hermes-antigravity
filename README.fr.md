@@ -17,7 +17,7 @@ foreach ($name in "personal", "work") {
 
 Redï¿½marrez Hermes puis sï¿½lectionnez `antigravity-personal` ou `antigravity-work` dans `/model`, ou dï¿½finissez `model.provider`. Chaque dossier crï¿½e un fournisseur, mï¿½me avant connexion. Utilisez une lettre minuscule ASCII puis au plus 47 minuscules, chiffres, tirets ou traits de soulignement. Le nom `acp` est rï¿½servï¿½. Gardez ces dossiers locaux privï¿½s, hors de Git.
 
-Seul le fournisseur par dï¿½faut `antigravity-acp` utilise `ANTIGRAVITY_ACP_ARGS`. Les comptes nommï¿½s partagent le choix de lï¿½exï¿½cutable, avec des arguments fixes. Le changement est manuel. La mï¿½moire et lï¿½historique restent communs au profil Hermes. Pour masquer un compte sans dï¿½connexion, dï¿½placez son dossier hors du rï¿½pertoire des comptes et redï¿½marrez Hermes.
+Sans compte nommé, seul le fournisseur par dï¿½faut `antigravity-acp` utilise `ANTIGRAVITY_ACP_ARGS`. Les comptes nommï¿½s partagent le choix de lï¿½exï¿½cutable, avec des arguments fixes. Le changement est manuel. La mï¿½moire et lï¿½historique restent communs au profil Hermes. Pour masquer un compte sans dï¿½connexion, dï¿½placez son dossier hors du rï¿½pertoire des comptes et redï¿½marrez Hermes.
 
 ---
 
