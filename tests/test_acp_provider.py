@@ -74,10 +74,10 @@ class _FakeAgy:
 
     _ENV_KEYS = (
         "FAKE_AGY_STATE", "FAKE_AGY_MODE", "FAKE_AGY_SCRIPT", "FAKE_AGY_ADVERTISE",
-        "ANTIGRAVITY_ACP_COMMAND", "ANTIGRAVITY_ACP_ARGS",
+        "FAKE_AGY_CAPS", "ANTIGRAVITY_ACP_COMMAND", "ANTIGRAVITY_ACP_ARGS",
     )
 
-    def __init__(self, *, script=None, advertise=None, mode=None):
+    def __init__(self, *, script=None, advertise=None, mode=None, caps=None):
         self._tmp = tempfile.TemporaryDirectory(prefix="fake-agy-")
         self.state = Path(self._tmp.name)
         self._saved = {key: os.environ.get(key) for key in self._ENV_KEYS}
@@ -85,6 +85,7 @@ class _FakeAgy:
         os.environ["FAKE_AGY_MODE"] = mode or ""
         os.environ["FAKE_AGY_SCRIPT"] = json.dumps(script or [])
         os.environ["FAKE_AGY_ADVERTISE"] = json.dumps(advertise) if advertise is not None else ""
+        os.environ["FAKE_AGY_CAPS"] = json.dumps(caps) if caps is not None else ""
         os.environ["ANTIGRAVITY_ACP_COMMAND"] = sys.executable
         os.environ["ANTIGRAVITY_ACP_ARGS"] = _fake_args_value()
 
@@ -474,3 +475,151 @@ def test_early_exit_error_maps_signed_out_stderr():
     client = AntigravityACPClient(acp_command="agy", acp_args=["acp"])
     assert ACP_SIGNIN_HINT in (client.early_exit_error("Error: not logged in") or "")
     assert client.early_exit_error("segfault: core dumped") is None
+
+
+def test_prompt_budget_preserves_latest_user_turn_and_tool_metadata():
+    """Oversized history trims older tool dumps / middle turns, never the latest user turn."""
+    if not _ACP_AVAILABLE:
+        return
+    messages = [
+        {"role": "system", "content": "SYS_PROMPT_MARKER"},
+        {"role": "user", "content": "OPENING_GOAL_MARKER"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_old_1",
+                "type": "function",
+                "function": {"name": "execute_code", "arguments": "{\"cmd\": \"hermes --help\"}"},
+            }],
+        },
+        {
+            "role": "tool",
+            "name": "execute_code",
+            "tool_call_id": "call_old_1",
+            "content": "BIG_TOOL_HEAD\n" + ("X" * 240_000) + "\nBIG_TOOL_TAIL",
+        },
+        {"role": "assistant", "content": "Middle summary"},
+        {"role": "user", "content": "LATEST_USER_QUESTION_MARKER"},
+    ]
+    system_sections, system_text, conversation = _acp._split_system_and_conversation(messages)
+    assert "SYS_PROMPT_MARKER" in system_text
+    assert any("call_old_1" in text and "execute_code" in text for _, text, _ in conversation)
+    assert any("Tool (execute_code, id=call_old_1):" in text for _, text, _ in conversation)
+
+    prompt = _acp._fit_prompt_to_budget(
+        conversation,
+        prefix_sections=[],
+        suffix="Continue the conversation from the latest user request.",
+    )
+    assert len(prompt.encode("utf-8")) <= _acp._MAX_USER_PROMPT_BYTES
+    assert "OPENING_GOAL_MARKER" in prompt
+    assert "LATEST_USER_QUESTION_MARKER" in prompt
+    assert "BIG_TOOL_HEAD" in prompt and "BIG_TOOL_TAIL" in prompt
+    assert "omitted" in prompt
+
+
+def test_prompt_budget_elides_middle_turns_when_non_tool_history_exceeds_cap():
+    if not _ACP_AVAILABLE:
+        return
+    messages = [{"role": "user", "content": "FIRST_GOAL_SENTINEL"}]
+    for idx in range(20):
+        messages.append({"role": "assistant", "content": f"TURN_{idx}_" + ("M" * 15_000)})
+        messages.append({"role": "user", "content": f"FOLLOWUP_{idx}"})
+    messages.append({"role": "user", "content": "FINAL_ACTIVE_REQUEST_SENTINEL"})
+    _, _, conversation = _acp._split_system_and_conversation(messages)
+    prompt = _acp._fit_prompt_to_budget(
+        conversation,
+        prefix_sections=[],
+        suffix="Continue the conversation from the latest user request.",
+    )
+    assert len(prompt.encode("utf-8")) <= _acp._MAX_USER_PROMPT_BYTES
+    assert "FINAL_ACTIVE_REQUEST_SENTINEL" in prompt
+    assert "earlier messages" in prompt
+
+
+def test_antigravity_capabilities_use_system_prompt_append_session_reuse_and_usage():
+    """Real agy acp capabilities move system/tools out of user prompt, reuse sessions, and report usage."""
+    if not _ACP_AVAILABLE:
+        return
+    caps = {
+        "_meta": {
+            "antigravity": {
+                "systemPrompt": {"append": True},
+                "turnUsage": True,
+            }
+        }
+    }
+    fake = _FakeAgy(
+        caps=caps,
+        script=[
+            {"op": "chunk", "text": "FIRST_REPLY"},
+            {
+                "op": "result",
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1200,
+                    "cachedReadTokens": 800,
+                    "outputTokens": 45,
+                    "totalTokens": 2045,
+                },
+            },
+        ],
+    )
+    tools = [{
+        "type": "function",
+        "function": {"name": "write_file", "description": "Write", "parameters": {"type": "object"}},
+    }]
+    try:
+        # Turn 1 (fresh client instance, like Hermes per-request client lifecycle)
+        c1 = fake.client()
+        r1 = c1.chat.completions.create(
+            model="fake-model-a",
+            messages=[
+                {"role": "system", "content": "HERMES_SYSTEM_PROMPT"},
+                {"role": "user", "content": "TURN_ONE_UNIQUE"},
+            ],
+            tools=tools,
+            timeout=15,
+        )
+        c1.close()
+        assert r1.choices[0].message.content == "FIRST_REPLY"
+        assert r1.usage.prompt_tokens == 2000
+        assert r1.usage.completion_tokens == 45
+        assert r1.usage.total_tokens == 2045
+        assert r1.usage.prompt_tokens_details.cached_tokens == 800
+
+        # Turn 2 on a brand new client instance must reuse the pooled ACP session and send only the delta!
+        c2 = fake.client()
+        r2 = c2.chat.completions.create(
+            model="fake-model-a",
+            messages=[
+                {"role": "system", "content": "HERMES_SYSTEM_PROMPT"},
+                {"role": "user", "content": "TURN_ONE_UNIQUE"},
+                {"role": "assistant", "content": "FIRST_REPLY"},
+                {"role": "user", "content": "TURN_TWO_DELTA"},
+            ],
+            tools=tools,
+            timeout=15,
+        )
+        c2.close()
+        assert r2.choices[0].message.content == "FIRST_REPLY"
+
+        frames = fake.received_frames()
+        session_news = [f for f in frames if f.get("method") == "session/new"]
+        prompts = [f for f in frames if f.get("method") == "session/prompt"]
+        assert len(session_news) == 1, f"expected 1 reused session/new, got {len(session_news)}"
+        appended = session_news[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+        assert "HERMES_SYSTEM_PROMPT" in appended
+        assert "write_file" in appended
+        assert len(prompts) == 2
+        prompt1_text = prompts[0]["params"]["prompt"][0]["text"]
+        prompt2_text = prompts[1]["params"]["prompt"][0]["text"]
+        assert "HERMES_SYSTEM_PROMPT" not in prompt1_text
+        assert "TURN_ONE_UNIQUE" in prompt1_text
+        assert "TURN_TWO_DELTA" in prompt2_text
+        assert "TURN_ONE_UNIQUE" not in prompt2_text
+    finally:
+        _acp._SESSION_POOL.close_all()
+        assert fake.live_children() == []
+        fake.stop()

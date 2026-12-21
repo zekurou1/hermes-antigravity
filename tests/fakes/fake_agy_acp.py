@@ -172,9 +172,12 @@ def _answer_prompt(message_id: object, mode: str) -> None:
             elif op == "hang":
                 time.sleep(3600)
             elif op == "result":
+                result_payload = {"stopReason": step.get("stopReason") or "end_turn"}
+                if isinstance(step.get("usage"), dict):
+                    result_payload["usage"] = step["usage"]
                 _send({
                     "jsonrpc": "2.0", "id": message_id,
-                    "result": {"stopReason": step.get("stopReason") or "end_turn"},
+                    "result": result_payload,
                 })
                 return
         _send({"jsonrpc": "2.0", "id": message_id, "result": {"stopReason": "end_turn"}})
@@ -231,9 +234,11 @@ def main() -> int:
             continue  # notification; ignore
 
         if method == "initialize":
+            caps_raw = os.environ.get("FAKE_AGY_CAPS", "").strip()
+            caps = json.loads(caps_raw) if caps_raw else {}
             _send({
                 "jsonrpc": "2.0", "id": message_id,
-                "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []},
+                "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": []},
             })
         elif method == "session/new":
             if mode == "auth_error":
