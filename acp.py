@@ -1,6 +1,6 @@
 """ACP provider — the official Antigravity CLI (``agy acp``) for Hermes Agent.
 
-This is the plugin's only provider, ``antigravity-acp`` (alias ``agy-acp``). It
+The default provider is ``antigravity-acp`` (alias ``agy-acp``). It
 drives the official Antigravity CLI over the Agent Client Protocol through the
 Hermes core's ``agent.acp_client.ACPClient``; the direct-OAuth transport was
 removed in v3.0.0 because it impersonated Google's official client and led to
@@ -17,7 +17,9 @@ process.
 """
 from __future__ import annotations
 
+import re
 import shutil
+from pathlib import Path
 from typing import Any
 
 from providers.base import ProviderProfile
@@ -83,7 +85,7 @@ if ACPClient is not None:
             """
             text = (stderr_text or "").lower()
             if any(marker in text for marker in _ACP_UNSIGNED_MARKERS):
-                return f"{self.label}: {ACP_SIGNIN_HINT}"
+                return f"{self.label}: {self.auth_required_hint}"
             return None
 
     class AntigravityACPProfile(ProviderProfile):
@@ -91,7 +93,16 @@ if ACPClient is not None:
 
         def create_client(self, **client_kwargs: Any) -> Any:
             """Return the ACP client. The core passes the resolved command/args in kwargs."""
-            return AntigravityACPClient(**client_kwargs)
+            if self.name == "antigravity-acp":
+                return AntigravityACPClient(**client_kwargs)
+            # Pin both runtime and discovery to this account even if Hermes
+            # passes global ACP args or a cached command argument list.
+            client_kwargs["acp_args"] = list(self.process_args)
+            client_kwargs["base_url"] = self.base_url
+            client = AntigravityACPClient(**client_kwargs)
+            client.label = self.display_name
+            client.auth_required_hint = self.description
+            return client
 
         def discover_models(self, **_: Any) -> list[dict[str, Any]]:
             """Live models advertised by ``session/new``.
@@ -100,7 +111,7 @@ if ACPClient is not None:
             deliberately empty, so a broken CLI never resurrects curated ids.
             """
             try:
-                models = AntigravityACPClient().list_models()
+                models = self.create_client().list_models()
             except Exception:
                 return []
             return [{"id": model_id, "label": model_id} for model_id in models]
@@ -115,7 +126,7 @@ if ACPClient is not None:
 
         def setup_status(self, **_: Any) -> dict[str, Any]:
             """Whether ``agy`` is on PATH and answers an ACP session (spawns the CLI once)."""
-            client = AntigravityACPClient()
+            client = self.create_client()
             command = client._acp_command
             if shutil.which(command) is None:
                 return {
@@ -130,7 +141,7 @@ if ACPClient is not None:
                 return {
                     "available": True,
                     "logged_in": False,
-                    "detail": f"{ACP_SIGNIN_HINT} ({exc})",
+                    "detail": f"{client.auth_required_hint} ({exc})",
                     "login_command": None,
                 }
             return {
@@ -168,3 +179,45 @@ if ACPClient is not None:
 else:  # pragma: no cover - old core without agent.acp_client
     def antigravity_acp_profile():  # type: ignore[misc]
         raise RuntimeError("agent.acp_client is not available in this Hermes core")
+
+
+def named_profiles(root: Path):
+    """Discover opt-in CLI homes without opening any files inside them."""
+    if not root.is_dir() or root.is_symlink():
+        return
+    for folder in sorted(root.iterdir()):
+        slug = folder.name
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", slug):
+            continue
+        if folder.is_symlink() or not folder.is_dir() or folder.resolve() != root.resolve() / slug:
+            continue
+        profile = antigravity_acp_profile()
+        profile.name = f"antigravity-{slug}"
+        if profile.name == "antigravity-acp":
+            continue
+        profile.aliases = ()
+        profile.display_name = f"Antigravity ACP ({slug})"
+        profile.base_url = f"acp://{profile.name}"
+        profile.process_args = ("acp", "--gemini-dir", str(folder.absolute()),
+                                "--app-data-dir", "antigravity-acp")
+        profile.process_args_env_var = ""
+        profile.env_vars = profile.process_command_env_vars
+        profile.description = (
+            f'For {slug}, run agy acp --gemini-dir "{folder.absolute()}" '
+            '--app-data-dir antigravity-acp --login'
+        )
+        profile.auth_handler = _account_auth(profile.description)
+        yield profile
+
+
+def _account_auth(hint: str):
+    def handle(action: str, args: Any) -> bool:
+        if action not in ("add", "status", "logout"):
+            return False
+        if action == "logout":
+            print("Manage sign-out in the Antigravity CLI for this profile. No login was removed.")
+        else:
+            print(hint)
+        return True
+
+    return handle

@@ -1,5 +1,23 @@
 # Plugin Google Antigravity ACP pour Hermes Agent
 
+## Plusieurs comptes (fork)
+
+Installez cette branche avec la commande Git ci-dessous. Les badges de version et PyPI concernent le plugin d�origine. Dans PowerShell, cr�ez un dossier par compte et choisissez le compte Google correspondant � chaque connexion. Adaptez `$HOME/.hermes` au profil Hermes actif si n�cessaire.
+
+```powershell
+foreach ($name in "personal", "work") {
+    $dir = New-Item -ItemType Directory -Force -Path "$HOME/.hermes/antigravity-accounts/$name"
+    agy acp --gemini-dir $dir.FullName --app-data-dir antigravity-acp --login
+    if ($LASTEXITCODE -ne 0) { break }
+}
+```
+
+Red�marrez Hermes puis s�lectionnez `antigravity-personal` ou `antigravity-work` dans `/model`, ou d�finissez `model.provider`. Chaque dossier cr�e un fournisseur, m�me avant connexion. Utilisez une lettre minuscule ASCII puis au plus 47 minuscules, chiffres, tirets ou traits de soulignement. Le nom `acp` est r�serv�. Gardez ces dossiers locaux priv�s, hors de Git.
+
+Seul le fournisseur par d�faut `antigravity-acp` utilise `ANTIGRAVITY_ACP_ARGS`. Les comptes nomm�s partagent le choix de l�ex�cutable, avec des arguments fixes. Le changement est manuel. La m�moire et l�historique restent communs au profil Hermes. Pour masquer un compte sans d�connexion, d�placez son dossier hors du r�pertoire des comptes et red�marrez Hermes.
+
+---
+
 [![Release](https://img.shields.io/github/v/release/zeyxx/hermes-antigravity?sort=semver)](https://github.com/zeyxx/hermes-antigravity/releases)
 [![PyPI](https://img.shields.io/pypi/v/hermes-antigravity)](https://pypi.org/project/hermes-antigravity/)
 [![CI](https://github.com/zeyxx/hermes-antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/zeyxx/hermes-antigravity/actions/workflows/ci.yml)
@@ -41,14 +59,14 @@ Commencer par l'[index de documentation](docs/index.md) : [architecture](docs/ar
 
 ## Installation et activation
 
-1. Installez le plugin dans votre profil Hermes (clonez le tag `v3.0.1` dans
+1. Installez le plugin dans votre profil Hermes (clonez la branche `multi-account` dans
    `~/.hermes/plugins/model-providers/antigravity`, ou utilisez votre
    installateur de plugins). Les artefacts de paquet sont aussi publiés sur
    PyPI sous `hermes-antigravity` ; le clone de répertoire reste l'installation
    standard du plugin.
    ```bash
-   git clone --branch v3.0.1 --depth 1 \
-     https://github.com/zeyxx/hermes-antigravity.git \
+   git clone --branch multi-account --depth 1 \
+     https://github.com/zekurou1/hermes-antigravity.git \
      ~/.hermes/plugins/model-providers/antigravity
    ```
 2. Choisissez **Antigravity ACP (official CLI)** dans `hermes model`, ou posez :

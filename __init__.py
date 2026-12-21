@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 MIN_CORE_VERSION = "0.22.6"
 
 try:
-    from .acp import ACPClient as _ACPClientBase, antigravity_acp_profile
+    from .acp import ACPClient as _ACPClientBase, antigravity_acp_profile, named_profiles
 except ImportError:
-    from acp import ACPClient as _ACPClientBase, antigravity_acp_profile
+    from acp import ACPClient as _ACPClientBase, antigravity_acp_profile, named_profiles
 
 if _ACPClientBase is None:
     logger.error(
@@ -31,3 +31,11 @@ else:
     antigravity_acp = antigravity_acp_profile()
     register_provider(antigravity_acp)
     logger.debug("Antigravity ACP provider registered")
+
+    from hermes_constants import get_hermes_home
+
+    try:
+        for account in named_profiles(get_hermes_home() / "antigravity-accounts"):
+            register_provider(account)
+    except OSError as exc:
+        logger.warning("Could not scan Antigravity account directories: %s", exc)

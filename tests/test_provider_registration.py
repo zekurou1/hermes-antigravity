@@ -66,3 +66,36 @@ def test_removed_direct_modules_are_absent():
         "translator.py", "_qrgen.py", "transport_contract.json", "UPSTREAM_DRIFT.md",
     ):
         assert not (ROOT / name).exists(), f"direct artifact still present: {name}"
+
+def test_named_accounts_are_isolated_across_all_client_paths():
+    import tempfile
+    from unittest.mock import patch
+
+    import acp
+
+    with tempfile.TemporaryDirectory(prefix="two accounts ") as tmp:
+        root = Path(tmp) / "antigravity-accounts"
+        root.mkdir()
+        for name in ("work", "personal", "acp", "Invalid name"):
+            (root / name).mkdir()
+        (root / "file").touch()
+        with patch("hermes_constants.get_hermes_home", return_value=root.parent), \
+             patch("providers.register_provider") as register:
+            _load_repo_package("two_accounts")
+            assert [call.args[0].name for call in register.call_args_list] == [
+                "antigravity-acp", "antigravity-personal", "antigravity-work",
+            ]
+        personal, work = acp.named_profiles(root)
+        assert [personal.name, work.name] == ["antigravity-personal", "antigravity-work"]
+        assert personal.base_url != work.base_url
+        assert not personal.aliases and not work.aliases
+        with patch.object(acp.AntigravityACPClient, "list_models", autospec=True,
+                          side_effect=lambda client: [Path(client._acp_args[2]).name]), \
+             patch("shutil.which", return_value="agy"):
+            for profile, slug in ((personal, "personal"), (work, "work")):
+                client = profile.create_client(acp_args=["acp", "--gemini-dir", "wrong"])
+                assert client._acp_args == ["acp", "--gemini-dir", str(root / slug),
+                                            "--app-data-dir", "antigravity-acp"]
+                assert profile.fetch_models() == [slug]
+                assert profile.setup_status()["logged_in"]
+                assert str(root / slug) in client.early_exit_error("not logged in")
