@@ -2,11 +2,14 @@
 
 ## Multiple accounts (fork)
 
-Install this branch using the clone command below. The upstream release and PyPI badges refer to the original single-account plugin. In PowerShell, create a folder per account and sign in separately. Choose the matching Google account in each browser flow. Use your active Hermes profile directory in place of `$HOME/.hermes` if different.
+Install this branch using the clone command below. The upstream release and PyPI badges refer to the original single-account plugin. In a fresh PowerShell window (close it after sign-in), create a folder per account and sign in separately. Choose the matching Google account in each browser flow. Use your active Hermes profile directory in place of `$HOME/.hermes` if different.
 
 ```powershell
 foreach ($name in "personal", "work") {
     $dir = New-Item -ItemType Directory -Force -Path "$HOME/.hermes/antigravity-accounts/$name"
+    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
+    $env:AGY_ACP_FORCE_FILE_STORAGE = "1"
+    $env:GEMINI_HOME = $dir.FullName
     agy acp --gemini-dir $dir.FullName --app-data-dir antigravity-acp --login
     if ($LASTEXITCODE -ne 0) { break }
 }

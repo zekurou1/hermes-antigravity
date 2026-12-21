@@ -99,3 +99,22 @@ def test_named_accounts_are_isolated_across_all_client_paths():
                 assert profile.fetch_models() == [slug]
                 assert profile.setup_status()["logged_in"]
                 assert str(root / slug) in client.early_exit_error("not logged in")
+
+def test_named_process_uses_private_login_storage():
+    import tempfile
+    from unittest.mock import patch
+
+    import acp
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "work"
+        folder.mkdir()
+        profile, = acp.named_profiles(Path(tmp))
+        client = profile.create_client()
+        with patch("agent.acp_client._build_subprocess_env", return_value={"GOOGLE_API_KEY": "mock"}), \
+             patch("acp.subprocess.Popen") as spawn:
+            client._spawn()
+            env = spawn.call_args.kwargs["env"]
+            assert env["GEMINI_HOME"] == str(folder)
+            assert env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == env["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
+            assert "GOOGLE_API_KEY" not in env

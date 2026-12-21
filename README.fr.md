@@ -2,11 +2,14 @@
 
 ## Plusieurs comptes (fork)
 
-Installez cette branche avec la commande Git ci-dessous. Les badges de version et PyPI concernent le plugin dï¿½origine. Dans PowerShell, crï¿½ez un dossier par compte et choisissez le compte Google correspondant ï¿½ chaque connexion. Adaptez `$HOME/.hermes` au profil Hermes actif si nï¿½cessaire.
+Installez cette branche avec la commande Git ci-dessous. Les badges de version et PyPI concernent le plugin dï¿½origine. Dans une nouvelle fenêtre PowerShell (à fermer après la connexion), crï¿½ez un dossier par compte et choisissez le compte Google correspondant ï¿½ chaque connexion. Adaptez `$HOME/.hermes` au profil Hermes actif si nï¿½cessaire.
 
 ```powershell
 foreach ($name in "personal", "work") {
     $dir = New-Item -ItemType Directory -Force -Path "$HOME/.hermes/antigravity-accounts/$name"
+    $env:AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1"
+    $env:AGY_ACP_FORCE_FILE_STORAGE = "1"
+    $env:GEMINI_HOME = $dir.FullName
     agy acp --gemini-dir $dir.FullName --app-data-dir antigravity-acp --login
     if ($LASTEXITCODE -ne 0) { break }
 }

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,31 @@ if ACPClient is not None:
                 return f"{self.label}: {self.auth_required_hint}"
             return None
 
+    class NamedAccountClient(AntigravityACPClient):
+        """Keep the CLI out of the shared OS login. Hermes has no per-client env hook."""
+
+        def _spawn(self) -> subprocess.Popen[str]:
+            from agent.acp_client import _build_subprocess_env
+            from hermes_cli._subprocess_compat import windows_hide_flags
+
+            env = _build_subprocess_env()
+            for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+                        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT",
+                        "GOOGLE_GENAI_USE_VERTEXAI", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH"):
+                env.pop(key, None)
+            env.update(GEMINI_HOME=self._acp_args[2], AGY_CLI_FORCE_FILE_TOKEN_STORAGE="1",
+                       AGY_ACP_FORCE_FILE_STORAGE="1", AGY_CLI_DISABLE_AUTO_UPDATE="true")
+            proc = subprocess.Popen(
+                [self._acp_command, *self._acp_args], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                errors="replace", bufsize=1, cwd=self._acp_cwd, env=env,
+                creationflags=windows_hide_flags(),
+            )
+            with self._active_process_lock:
+                self._active_processes.add(proc)
+                self.is_closed = False
+            return proc
+
     class AntigravityACPProfile(ProviderProfile):
         """Primary profile: the official Antigravity CLI over ACP (``agy acp``)."""
 
@@ -99,7 +125,7 @@ if ACPClient is not None:
             # passes global ACP args or a cached command argument list.
             client_kwargs["acp_args"] = list(self.process_args)
             client_kwargs["base_url"] = self.base_url
-            client = AntigravityACPClient(**client_kwargs)
+            client = NamedAccountClient(**client_kwargs)
             client.label = self.display_name
             client.auth_required_hint = self.description
             return client
@@ -203,7 +229,8 @@ def named_profiles(root: Path):
         profile.process_args_env_var = ""
         profile.env_vars = profile.process_command_env_vars
         profile.description = (
-            f'For {slug}, run agy acp --gemini-dir "{folder.absolute()}" '
+            f'For {slug}, set AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, AGY_ACP_FORCE_FILE_STORAGE=1 '
+            f'and GEMINI_HOME="{folder.absolute()}" in a fresh shell, then run agy acp --gemini-dir "{folder.absolute()}" '
             '--app-data-dir antigravity-acp --login'
         )
         profile.auth_handler = _account_auth(profile.description)
