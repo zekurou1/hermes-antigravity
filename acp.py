@@ -353,7 +353,6 @@ if ACPClient is not None:
             self.stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
             self.request_ids = iter(range(1, 1 << 62))
             self.session_id = ""
-            self.supports_system_append = False
             self.supports_session_reuse = False
             self.committed_hashes: list[str] = []
             self.last_used = time.monotonic()
@@ -556,7 +555,6 @@ if ACPClient is not None:
             *,
             deadline: float,
             requested_model: str,
-            system_text: str,
             allow_file_requests: bool = True,
         ) -> _LiveACPSession:
             proc = self._spawn()
@@ -569,19 +567,15 @@ if ACPClient is not None:
                 caps = init_result.get("agentCapabilities") if isinstance(init_result, dict) else None
                 meta = caps.get("_meta") if isinstance(caps, dict) else None
                 ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
-                sys_cap = ag_meta.get("systemPrompt") if isinstance(ag_meta, dict) else None
-                sess.supports_system_append = bool(isinstance(sys_cap, dict) and sys_cap.get("append"))
+                # Deliberately do NOT send ``_meta.antigravity.systemPrompt.append`` on
+                # ``session/new``: in agy 1.6.1 it flips ``agentScript=true`` and causes
+                # Google's backend to reject real Hermes prompts on Gemini Neon with HTTP 429
+                # RESOURCE_EXHAUSTED even with 98% quota remaining.
                 sess.supports_session_reuse = bool(
-                    isinstance(ag_meta, dict)
-                    and (ag_meta.get("turnUsage") or sess.supports_system_append)
+                    isinstance(ag_meta, dict) and ag_meta.get("turnUsage")
                 )
-                session_params: dict[str, Any] = {"cwd": self._acp_cwd, "mcpServers": []}
-                if sess.supports_system_append and system_text:
-                    session_params["_meta"] = {
-                        "antigravity": {"systemPrompt": {"append": system_text}}
-                    }
                 session = sess.request(
-                    self, "session/new", session_params,
+                    self, "session/new", {"cwd": self._acp_cwd, "mcpServers": []},
                     deadline=deadline, allow_file_requests=allow_file_requests,
                 ) or {}
                 sess.session_id = str(session.get("sessionId") or "").strip()
@@ -632,7 +626,6 @@ if ACPClient is not None:
                 pool_key=pool_key,
                 requested_model=requested_model,
                 system_sections=system_sections,
-                system_text=system_text,
                 conversation=conversation,
                 timeout_seconds=timeout_seconds,
             )
@@ -657,7 +650,6 @@ if ACPClient is not None:
             pool_key: tuple[Any, ...],
             requested_model: str,
             system_sections: list[str],
-            system_text: str,
             conversation: list[tuple[str, str, str]],
             timeout_seconds: float,
         ) -> tuple[str, str, SimpleNamespace]:
@@ -688,12 +680,10 @@ if ACPClient is not None:
                         sess = self._open_live_session(
                             deadline=deadline,
                             requested_model=requested_model,
-                            system_text=system_text,
                         )
-                        prefix = [] if sess.supports_system_append else system_sections
                         prompt_text = _fit_prompt_to_budget(
                             conversation,
-                            prefix_sections=prefix,
+                            prefix_sections=system_sections,
                             suffix="Continue the conversation from the latest user request.",
                         )
                     prompt_result = sess.request(
@@ -705,16 +695,17 @@ if ACPClient is not None:
                         reasoning_parts=reasoning_parts,
                         usage_updates=usage_updates,
                     )
-                    if sess.supports_session_reuse and sess.is_alive() and not self.is_closed:
+                    usage = _extract_usage(prompt_result, usage_updates)
+                    reply_text = "".join(text_parts)
+                    # Do not pool a session whose turn ended with zero usage (e.g. agy acp
+                    # emitting an internal 429/error banner as text with stopReason=end_turn).
+                    healthy_turn = usage.total_tokens > 0
+                    if sess.supports_session_reuse and healthy_turn and sess.is_alive() and not self.is_closed:
                         sess.committed_hashes = [c[2] for c in conversation]
                         self._detach_process(sess.proc)
                         _SESSION_POOL.checkin(pool_key, sess)
                         pooled = True
-                    return (
-                        "".join(text_parts),
-                        "".join(reasoning_parts),
-                        _extract_usage(prompt_result, usage_updates),
-                    )
+                    return reply_text, "".join(reasoning_parts), usage
                 except (RuntimeError, OSError) as exc:
                     closed_by_caller = self.is_closed
                     if sess is not None and not pooled:

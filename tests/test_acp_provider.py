@@ -538,8 +538,8 @@ def test_prompt_budget_elides_middle_turns_when_non_tool_history_exceeds_cap():
     assert "earlier messages" in prompt
 
 
-def test_antigravity_capabilities_use_system_prompt_append_session_reuse_and_usage():
-    """Real agy acp capabilities move system/tools out of user prompt, reuse sessions, and report usage."""
+def test_antigravity_capabilities_reuse_session_report_usage_and_avoid_agent_script():
+    """Real agy acp capabilities reuse sessions, report usage, and avoid systemPrompt.append."""
     if not _ACP_AVAILABLE:
         return
     caps = {
@@ -609,17 +609,43 @@ def test_antigravity_capabilities_use_system_prompt_append_session_reuse_and_usa
         session_news = [f for f in frames if f.get("method") == "session/new"]
         prompts = [f for f in frames if f.get("method") == "session/prompt"]
         assert len(session_news) == 1, f"expected 1 reused session/new, got {len(session_news)}"
-        appended = session_news[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
-        assert "HERMES_SYSTEM_PROMPT" in appended
-        assert "write_file" in appended
+        assert "_meta" not in session_news[0]["params"], "must not set systemPrompt.append (triggers 429)"
         assert len(prompts) == 2
         prompt1_text = prompts[0]["params"]["prompt"][0]["text"]
         prompt2_text = prompts[1]["params"]["prompt"][0]["text"]
-        assert "HERMES_SYSTEM_PROMPT" not in prompt1_text
+        assert "HERMES_SYSTEM_PROMPT" in prompt1_text
+        assert "write_file" in prompt1_text
         assert "TURN_ONE_UNIQUE" in prompt1_text
         assert "TURN_TWO_DELTA" in prompt2_text
+        assert "HERMES_SYSTEM_PROMPT" not in prompt2_text
         assert "TURN_ONE_UNIQUE" not in prompt2_text
     finally:
         _acp._SESSION_POOL.close_all()
         assert fake.live_children() == []
+        fake.stop()
+
+
+def test_zero_usage_error_turn_is_not_pooled():
+    """An agy acp turn returning an error banner with zero usage must reap the child instead of pooling it."""
+    if not _ACP_AVAILABLE:
+        return
+    fake = _FakeAgy(
+        caps={"_meta": {"antigravity": {"turnUsage": True}}},
+        script=[
+            {"op": "chunk", "text": "RESOURCE_EXHAUSTED (code 429)"},
+            {"op": "result", "stopReason": "end_turn"},
+        ],
+    )
+    try:
+        c = fake.client()
+        r = c.chat.completions.create(
+            model="fake-model-a",
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=15,
+        )
+        c.close()
+        assert "429" in r.choices[0].message.content
+        assert fake.live_children() == []
+    finally:
+        _acp._SESSION_POOL.close_all()
         fake.stop()
